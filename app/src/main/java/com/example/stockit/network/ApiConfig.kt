@@ -10,39 +10,48 @@ import retrofit2.http.*
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
-// Custom retry interceptor
+// Custom retry interceptor: retry only safe read requests.
 class RetryInterceptor(private val maxRetries: Int = 3) : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
-        var request = chain.request()
-        var response: Response? = null
-        var exception: IOException? = null
-        
+        val request = chain.request()
+        val isSafeMethod = request.method == "GET" || request.method == "HEAD"
+
+        if (!isSafeMethod || maxRetries <= 1) {
+            return chain.proceed(request)
+        }
+
+        var lastException: IOException? = null
+
         for (attempt in 0 until maxRetries) {
             try {
-                response?.close()
-                response = chain.proceed(request)
-                
-                if (response.isSuccessful) {
+                val response = chain.proceed(request)
+
+                if (response.isSuccessful || response.code < 500) {
                     return response
                 }
-                
-                if (response.code < 500) {
+
+                if (attempt == maxRetries - 1) {
                     return response
                 }
-                
+
+                response.close()
             } catch (e: IOException) {
-                exception = e
+                lastException = e
+
                 if (attempt == maxRetries - 1) {
                     throw e
                 }
             }
-            
-            if (attempt < maxRetries - 1) {
-                Thread.sleep((1000 * (attempt + 1)).toLong())
+
+            try {
+                Thread.sleep((1000L * (attempt + 1)))
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw IOException("Request retry interrupted", e)
             }
         }
-        
-        return response ?: throw (exception ?: IOException("Max retries exceeded"))
+
+        throw lastException ?: IOException("Max retries exceeded")
     }
 }
 
@@ -50,7 +59,7 @@ object ApiConfig {
     private const val BASE_URL = "https://test.vardhin.tech/"
     
     private val loggingInterceptor = HttpLoggingInterceptor().apply {
-        level = HttpLoggingInterceptor.Level.BODY
+        level = HttpLoggingInterceptor.Level.NONE
     }
     
     private val retryInterceptor = RetryInterceptor(maxRetries = 3)
@@ -61,7 +70,7 @@ object ApiConfig {
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
-        .retryOnConnectionFailure(true)
+        .retryOnConnectionFailure(false)
         .build()
     
     val retrofit: Retrofit = Retrofit.Builder()
@@ -183,18 +192,6 @@ interface StockApiService {
         @Query("offset") offset: Int = 0
     ): WalletTransactionsResponse
     
-    @POST("api/user/stocks/buy")
-    suspend fun buyStock(
-        @Header("Authorization") token: String,
-        @Body request: TradeRequest
-    ): TradeResponse
-    
-    @POST("api/user/stocks/sell")
-    suspend fun sellStock(
-        @Header("Authorization") token: String,
-        @Body request: TradeRequest
-    ): TradeResponse
-    
     @GET("api/user/portfolio")
     suspend fun getUserPortfolio(
         @Header("Authorization") token: String,
@@ -211,12 +208,6 @@ interface StockApiService {
     @GET("api/user/summary")
     suspend fun getUserSummary(@Header("Authorization") token: String): UserSummaryResponse
     
-    @POST("api/user/stocks/check-affordability")
-    suspend fun checkAffordability(
-        @Header("Authorization") token: String,
-        @Body request: AffordabilityRequest
-    ): AffordabilityResponse
-
     // Watchlist endpoints
     @GET("api/user/watchlist")
     suspend fun getUserWatchlist(
@@ -280,18 +271,6 @@ data class CompareStocksRequest(
 data class WalletTransactionRequest(
     val amount: Double,
     val description: String? = null
-)
-
-data class TradeRequest(
-    val symbol: String,
-    val quantity: Int,
-    val pricePerShare: Double? = null
-)
-
-data class AffordabilityRequest(
-    val symbol: String,
-    val quantity: Int,
-    val pricePerShare: Double? = null
 )
 
 // Response Data Classes
@@ -486,13 +465,6 @@ data class ChartMeta(
     val cached: Boolean? = null
 )
 
-data class AffordabilityResponse(
-    val success: Boolean,
-    val data: Any? = null,
-    val error: String? = null,
-    val timestamp: String? = null
-)
-
 data class WatchlistResponse(
     val success: Boolean,
     val totalStocks: Int?,
@@ -553,20 +525,3 @@ data class WalletTransactionItem(
     val createdAt: String
 )
 
-data class TradeResponse(
-    val success: Boolean,
-    val message: String? = null,
-    val error: String? = null,
-    val data: TradeData? = null,
-    val timestamp: String? = null
-)
-
-data class TradeData(
-    val transactionId: Int? = null,
-    val symbol: String? = null,
-    val quantity: Int? = null,
-    val price: Double? = null,
-    val totalAmount: Double? = null,
-    val type: String? = null, // "BUY" or "SELL"
-    val timestamp: String? = null
-)
